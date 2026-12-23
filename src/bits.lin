@@ -1,0 +1,415 @@
+//! Zero-GC bit-level Gorilla XOR `F64` and Delta-of-Delta timestamp codec.
+@file:NoGC
+
+import core.bits
+import core.mem
+
+/// Minimum block byte capacity required to hold a single uncompressed first point (8B ts + 8B val).
+pub const FIRST_POINT_BYTES: I64 = 16
+
+/// Maximum encoded bit length of a single subsequent point (68b DoD + 77b Gorilla XOR).
+pub const MAX_POINT_BITS: I64 = 145
+
+/// Losslessly reinterprets an IEEE-754 `F64` as its raw 64-bit representation.
+@Inline
+pub fun F64ToBits(v: F64) -> U64 {
+	// Lin 0.20.2 has no safe F64.ToBits(); mem.BitCast is the canonical pure-value conversion
+	// used by core.math, protobuf, and dataframe to preserve -0.0, subnormals, and NaN payloads.
+	unsafe mem.BitCast[U64, F64](v)
+}
+
+/// Losslessly reinterprets a raw 64-bit pattern as an IEEE-754 `F64`.
+@Inline
+pub fun BitsToF64(b: U64) -> F64 {
+	unsafe mem.BitCast[F64, U64](b)
+}
+
+/// Stack-allocated bit accumulator holding up to 192 MSB-first bits (zero heap allocation).
+pub struct EncodedBits {
+	pub w0: U64
+	pub w1: U64
+	pub w2: U64
+	pub bitLen: I64
+}
+
+def EncodedBits {
+	/// Creates an empty bit buffer.
+	@Inline
+	pub fun Empty() -> EncodedBits {
+		EncodedBits{
+			w0: 0u64
+			w1: 0u64
+			w2: 0u64
+			bitLen: 0
+		}
+	}
+
+	/// Appends the lowest `n` bits of `val` (`1 <= n <= 64`) in MSB-first order.
+	@Inline
+	pub fun PushBits(var self, val: U64, n: I64) {
+		if n <= 0 || n > 64 { return }
+		let masked = if n == 64 { val } else { val & (1u64 << n as U64) - 1u64 }
+		let pos = self.bitLen
+		if pos < 64 {
+			let space = 64 - pos
+			if n <= space {
+				self.w0 = self.w0 | masked << (space - n) as U64
+			} else {
+				let rem = n - space
+				self.w0 = self.w0 | masked >> rem as U64
+				self.w1 = self.w1 | masked << (64 - rem) as U64
+			}
+			self.bitLen = pos + n
+			return
+		}
+		if pos < 128 {
+			let space = 128 - pos
+			if n <= space {
+				self.w1 = self.w1 | masked << (space - n) as U64
+			} else {
+				let rem = n - space
+				self.w1 = self.w1 | masked >> rem as U64
+				self.w2 = self.w2 | masked << (64 - rem) as U64
+			}
+			self.bitLen = pos + n
+			return
+		}
+		if pos < 192 {
+			let space = 192 - pos
+			if n <= space {
+				self.w2 = self.w2 | masked << (space - n) as U64
+				self.bitLen = pos + n
+			}
+		}
+	}
+
+	/// Appends a single bit (`1` if `b` is true, `0` otherwise).
+	@Inline
+	pub fun PushBit(var self, b: Bool) {
+		if b {
+			self.PushBits(1u64, 1)
+		} else {
+			self.PushBits(0u64, 1)
+		}
+	}
+}
+
+/// Per-block streaming encoder/decoder state for Delta-of-Delta timestamps and Gorilla XOR values.
+pub struct GorillaState {
+	pub prevTs: I64
+	pub prevDelta: U64
+	pub prevValBits: U64
+	pub prevLeading: I64
+	pub prevTrailing: I64
+	pub hasPrevWindow: Bool
+}
+
+def GorillaState {
+	/// Initializes encoder/decoder state after the first point of a block.
+	@Inline
+	pub fun AfterFirst(tsMs: I64, valBits: U64) -> GorillaState {
+		GorillaState{
+			prevTs: tsMs
+			prevDelta: 0u64
+			prevValBits: valBits
+			prevLeading: 0
+			prevTrailing: 0
+			hasPrevWindow: false
+		}
+	}
+}
+
+/// Output of encoding a single point.
+pub struct EncodeResult {
+	pub bits: EncodedBits
+	pub state: GorillaState
+}
+
+/// Output of decoding a single point from a block bitstream.
+pub struct DecodedPoint {
+	pub tsMs: I64
+	pub valBits: U64
+	pub nextBitPos: I64
+	pub nextState: GorillaState
+}
+
+/// Encodes the first point of a block as raw 64-bit timestamp + raw 64-bit IEEE-754 value.
+@Inline
+pub fun EncodeFirstPoint(tsMs: I64, valBits: U64) -> EncodeResult {
+	var out = EncodedBits.Empty()
+	out.PushBits(tsMs as U64, 64)
+	out.PushBits(valBits, 64)
+	EncodeResult{ bits: out; state: GorillaState.AfterFirst(tsMs, valBits) }
+}
+
+/// Encodes a subsequent point using Gorilla Delta-of-Delta timestamp coding and XOR `F64` coding.
+/// Arithmetic on timestamp deltas is wrapping mod `2^64`, guaranteeing lossless round-trip for all `I64` pairs.
+@Inline
+pub fun EncodeNextPoint(tsMs: I64, valBits: U64, state: GorillaState) -> EncodeResult {
+	var out = EncodedBits.Empty()
+	var next = state
+
+	// 1. Delta-of-Delta timestamp encoding: 1 / 9 / 12 / 16 / 68 bits.
+	let deltaU = tsMs as U64 - state.prevTs as U64
+	let dodU = deltaU - state.prevDelta
+	let dod = dodU as I64
+	if dod == 0 {
+		out.PushBits(0u64, 1)
+	} else if dod >= -63 && dod <= 64 {
+		out.PushBits(2u64, 2) // 10
+		out.PushBits((dod + 63) as U64, 7)
+	} else if dod >= -255 && dod <= 256 {
+		out.PushBits(6u64, 3) // 110
+		out.PushBits((dod + 255) as U64, 9)
+	} else if dod >= -2047 && dod <= 2048 {
+		out.PushBits(14u64, 4) // 1110
+		out.PushBits((dod + 2047) as U64, 12)
+	} else {
+		out.PushBits(15u64, 4) // 1111
+		out.PushBits(dodU, 64)
+	}
+	next.prevTs = tsMs
+	next.prevDelta = deltaU
+
+	// 2. Gorilla XOR floating-point encoding.
+	let xor = valBits ^ state.prevValBits
+	if xor == 0u64 {
+		out.PushBit(false)
+	} else {
+		out.PushBit(true)
+		let leading = bits.LeadingZeros64(xor)
+		let trailing = bits.TrailingZeros64(xor)
+		if state.hasPrevWindow && leading >= state.prevLeading && trailing >= state.prevTrailing {
+			out.PushBit(false)
+			let sigBits = 64 - state.prevLeading - state.prevTrailing
+			out.PushBits(xor >> state.prevTrailing as U64, sigBits)
+		} else {
+			out.PushBit(true)
+			let lead = if leading > 31 { 31 } else { leading }
+			let sigBits = 64 - lead - trailing
+			out.PushBits(lead as U64, 5)
+			out.PushBits((sigBits - 1) as U64, 6)
+			out.PushBits(xor >> trailing as U64, sigBits)
+			next.prevLeading = lead
+			next.prevTrailing = trailing
+			next.hasPrevWindow = true
+		}
+		next.prevValBits = valBits
+	}
+
+	EncodeResult{ bits: out; state: next }
+}
+
+/// Reads `count` (`0 <= count <= 64`) MSB-first bits from `data` starting at byte `baseByte` and bit offset `bitPos`.
+/// Returns `.None` if out of bounds of `[0, bitLen)` or `data`.
+@Inline
+pub fun ReadBitsFromSlice(data: Slice[U8], baseByte: I64, bitPos: I64, bitLen: I64, count: I64) -> ?U64 {
+	if count == 0 { return .Some(0u64) }
+	if count < 0 || count > 64 || bitPos < 0 || baseByte < 0 { return .None }
+	if count > bitLen - bitPos { return .None }
+	var out: U64 = 0u64
+	var rem = count
+	var pos = bitPos
+	let dataLen = data.Len()
+	for rem > 0 {
+		let byteIdx = baseByte + (pos >> 3)
+		if byteIdx < 0 || byteIdx >= dataLen { return .None }
+		let bitOff = pos & 7
+		let avail = 8 - bitOff
+		let take = if rem < avail { rem } else { avail }
+		let shift = avail - take
+		let mask = ((1u32 << take as U32) - 1u32) as U8
+		let chunk = (data[byteIdx] >> shift as U8 & mask) as U64
+		out = out << take as U64 | chunk
+		pos += take
+		rem -= take
+	}
+	.Some(out)
+}
+
+/// Reads a single MSB-first bit at `bitPos` within `[0, bitLen)`.
+@Inline
+fun ReadOneBit(data: Slice[U8], baseByte: I64, bitPos: I64, bitLen: I64) -> ?Bool {
+	if bitPos < 0 || bitPos >= bitLen || baseByte < 0 { return .None }
+	let byteIdx = baseByte + (bitPos >> 3)
+	if byteIdx >= data.Len() { return .None }
+	let shift = (7 - (bitPos & 7)) as U8
+	let b = data[byteIdx] >> shift & 1u8 != 0u8
+	.Some(b)
+}
+
+/// Decodes the first point of a block starting at bit offset `0`.
+@Inline
+pub fun DecodeFirstPoint(data: Slice[U8], baseByte: I64, bitLen: I64) -> ?DecodedPoint {
+	if bitLen < 128 { return .None }
+	let tsU = match ReadBitsFromSlice(data, baseByte, 0, bitLen, 64) {
+		.Some(v) => v
+		.None => {
+			return .None
+		}
+	}
+	let valBits = match ReadBitsFromSlice(data, baseByte, 64, bitLen, 64) {
+		.Some(v) => v
+		.None => {
+			return .None
+		}
+	}
+	let tsMs = tsU as I64
+	.Some(DecodedPoint{
+		tsMs: tsMs
+		valBits: valBits
+		nextBitPos: 128
+		nextState: GorillaState.AfterFirst(tsMs, valBits)
+	})
+}
+
+/// Decodes a subsequent point starting at `bitPos` within `[0, bitLen)`.
+@Inline
+pub fun DecodeNextPoint(data: Slice[U8], baseByte: I64, bitPos: I64, bitLen: I64, state: GorillaState) -> ?DecodedPoint {
+	var pos = bitPos
+	var next = state
+
+	// 1. Decode Delta-of-Delta timestamp.
+	var dodU: U64 = 0u64
+	let b0 = match ReadOneBit(data, baseByte, pos, bitLen) {
+		.Some(v) => v
+		.None => {
+			return .None
+		}
+	}
+	pos += 1
+	if b0 {
+		let b1 = match ReadOneBit(data, baseByte, pos, bitLen) {
+			.Some(v) => v
+			.None => {
+				return .None
+			}
+		}
+		pos += 1
+		if !b1 {
+			let raw = match ReadBitsFromSlice(data, baseByte, pos, bitLen, 7) {
+				.Some(v) => v
+				.None => {
+					return .None
+				}
+			}
+			pos += 7
+			dodU = (raw as I64 - 63) as U64
+		} else {
+			let b2 = match ReadOneBit(data, baseByte, pos, bitLen) {
+				.Some(v) => v
+				.None => {
+					return .None
+				}
+			}
+			pos += 1
+			if !b2 {
+				let raw = match ReadBitsFromSlice(data, baseByte, pos, bitLen, 9) {
+					.Some(v) => v
+					.None => {
+						return .None
+					}
+				}
+				pos += 9
+				dodU = (raw as I64 - 255) as U64
+			} else {
+				let b3 = match ReadOneBit(data, baseByte, pos, bitLen) {
+					.Some(v) => v
+					.None => {
+						return .None
+					}
+				}
+				pos += 1
+				if !b3 {
+					let raw = match ReadBitsFromSlice(data, baseByte, pos, bitLen, 12) {
+						.Some(v) => v
+						.None => {
+							return .None
+						}
+					}
+					pos += 12
+					dodU = (raw as I64 - 2047) as U64
+				} else {
+					let raw = match ReadBitsFromSlice(data, baseByte, pos, bitLen, 64) {
+						.Some(v) => v
+						.None => {
+							return .None
+						}
+					}
+					pos += 64
+					dodU = raw
+				}
+			}
+		}
+	}
+	let deltaU = state.prevDelta + dodU
+	let tsMs = (state.prevTs as U64 + deltaU) as I64
+	next.prevTs = tsMs
+	next.prevDelta = deltaU
+
+	// 2. Decode Gorilla XOR floating-point value.
+	let valNonZero = match ReadOneBit(data, baseByte, pos, bitLen) {
+		.Some(v) => v
+		.None => {
+			return .None
+		}
+	}
+	pos += 1
+	var valBits = state.prevValBits
+	if valNonZero {
+		let newWindow = match ReadOneBit(data, baseByte, pos, bitLen) {
+			.Some(v) => v
+			.None => {
+				return .None
+			}
+		}
+		pos += 1
+		var lead = state.prevLeading
+		var trailing = state.prevTrailing
+		var sigBits: I64 = 0
+		if !newWindow {
+			if !state.hasPrevWindow { return .None }
+			sigBits = 64 - lead - trailing
+			if sigBits <= 0 || sigBits > 64 { return .None }
+		} else {
+			let lRaw = match ReadBitsFromSlice(data, baseByte, pos, bitLen, 5) {
+				.Some(v) => v
+				.None => {
+					return .None
+				}
+			}
+			pos += 5
+			let sRaw = match ReadBitsFromSlice(data, baseByte, pos, bitLen, 6) {
+				.Some(v) => v
+				.None => {
+					return .None
+				}
+			}
+			pos += 6
+			lead = lRaw as I64
+			sigBits = sRaw as I64 + 1
+			trailing = 64 - lead - sigBits
+			if trailing < 0 || sigBits <= 0 || sigBits > 64 { return .None }
+			next.prevLeading = lead
+			next.prevTrailing = trailing
+			next.hasPrevWindow = true
+		}
+		let payload = match ReadBitsFromSlice(data, baseByte, pos, bitLen, sigBits) {
+			.Some(v) => v
+			.None => {
+				return .None
+			}
+		}
+		pos += sigBits
+		let xor = payload << trailing as U64
+		valBits = state.prevValBits ^ xor
+		next.prevValBits = valBits
+	}
+
+	.Some(DecodedPoint{
+		tsMs: tsMs
+		valBits: valBits
+		nextBitPos: pos
+		nextState: next
+	})
+}

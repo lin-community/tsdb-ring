@@ -1,0 +1,573 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.bits
+import std.testing
+
+const I64_MIN_VAL: I64 = -9223372036854775807 - 1
+const I64_MAX_VAL: I64 = 9223372036854775807
+
+// Deterministic xorshift64 PRNG for reproducible tests.
+fun NextRand(var state: U64) -> U64 {
+	var x = state
+	x = x ^ x << 13u64
+	x = x ^ x >> 7u64
+	x = x ^ x << 17u64
+	state = x
+	x
+}
+
+fun ErrorKindTag(kind: TsdbErrorKind) -> I64 {
+	match kind {
+		.OutOfOrder => 1
+		.InvalidConfig => 2
+		.Full => 3
+		.Corrupt => 4
+	}
+}
+
+fun AssertErrKind(t: ^testing.Test, r: Unit ! TsdbError, expected: TsdbErrorKind, label: String) {
+	match r {
+		.Ok(_) => t.Fail(label + ": expected error, got Ok")
+		.Err(e) => t.Equal(ErrorKindTag(e.kind), ErrorKindTag(expected), label)
+	}
+}
+
+fun AssertNewErrKind(t: ^testing.Test, r: TsdbRing ! TsdbError, expected: TsdbErrorKind, label: String) {
+	match r {
+		.Ok(_) => t.Fail(label + ": expected error, got Ok")
+		.Err(e) => t.Equal(ErrorKindTag(e.kind), ErrorKindTag(expected), label)
+	}
+}
+
+fun MustNew(t: ^testing.Test, blockCount: I64, blockCapBytes: I64) -> TsdbRing {
+	match TsdbRing.New(blockCount, blockCapBytes) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("TsdbRing.New failed: " + e.ToString())
+			panic "TsdbRing.New failed"
+		}
+	}
+}
+
+fun MustPush(t: ^testing.Test, var ring: TsdbRing, tsMs: I64, value: F64) {
+	match ring.Push(tsMs, value) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Push failed: " + e.ToString())
+			panic "Push failed"
+		}
+	}
+}
+
+fun MustVerify(t: ^testing.Test, ring: TsdbRing) {
+	match ring.Verify() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Verify failed: " + e.ToString())
+			panic "Verify failed"
+		}
+	}
+}
+
+fun SmoothVal(i: I64) -> F64 {
+	// Realistic slowly-drifting IoT sensor reading (quarter-unit steps with steady stretches).
+	let bucket = i / 8
+	let wave = bucket % 40 - 20
+	let step = if i % 17 == 0 { i / 17 % 3 - 1 } else { 0 }
+	22.0 + (wave + step) as F64 * 0.25
+}
+
+fun SmoothTs(i: I64) -> I64 {
+	let jitter = if i % 10 == 0 { 1 } else { 0 }
+	1700000000000 + i * 1000 + jitter
+}
+
+// --- Layer 3 (placed first per C19): 4-worker independent-instance --race test ---
+
+@Test
+fun TestConcurrentIndependentRings(t: ^testing.Test) {
+	var tasks = List[Task[Bool]].New()
+	var w: I64 = 0
+	for w < 4 {
+		let wid = w
+		let tk = spawn {
+			var ok = true
+			var ringOpt = TsdbRing.New(4, 256)
+			match ringOpt {
+				.Err(_) => {
+					ok = false
+				}
+				.Ok(r) => {
+					var ring = r
+					var expectedTs = List[I64].WithCapacity(2000)
+					var expectedBits = List[U64].WithCapacity(2000)
+					let baseTs = 1000000 + wid * 100000
+					var i: I64 = 0
+					for i < 2000 {
+						let ts = baseTs + i * 500 + (if i % 11 == 0 { 2 } else { 0 })
+						let val = (wid * 100) as F64 + SmoothVal(i)
+						expectedTs.Push(ts)
+						expectedBits.Push(F64ToBits(val))
+						match ring.Push(ts, val) {
+							.Ok(_) => {}
+							.Err(_) => {
+								ok = false
+							}
+						}
+						i += 1
+					}
+					let stats = ring.Stats()
+					if stats.points <= 0 || stats.overwrittenBlocks <= 0 {
+						ok = false
+					}
+					match ring.Verify() {
+						.Ok(_) => {}
+						.Err(_) => {
+							ok = false
+						}
+					}
+					var outTs = List[I64].WithCapacity(stats.points)
+					var outVals = List[F64].WithCapacity(stats.points)
+					let got = ring.QueryRange(baseTs, baseTs + 2000 * 1000, var outTs, var outVals)
+					if got != stats.points {
+						ok = false
+					} else {
+						let start = 2000 - got
+						var k: I64 = 0
+						for k < got {
+							if outTs[k] != expectedTs[start + k] || F64ToBits(outVals[k]) != expectedBits[start + k] {
+								ok = false
+							}
+							k += 1
+						}
+					}
+				}
+			}
+			ok
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+	var idx: I64 = 0
+	for idx < tasks.Len() {
+		let res = tasks[idx].Join()
+		t.Assert(res, "worker completed cleanly")
+		idx += 1
+	}
+}
+
+// --- Layer 1: Bit-level lossless round-trip & exact range bounds ---
+
+@Test
+fun TestLosslessSpecialFloatAndExtremeBits(t: ^testing.Test) {
+	var ring = MustNew(t, 4, 512)
+	let bitPatterns: Slice[U64] = [0x0000000000000000u64, 0x8000000000000000u64, 0x0000000000000000u64, 0x8000000000000000u64, 0x0000000000000001u64, 0x0000000000000002u64, 0x0000000000000000u64, 0x000FFFFFFFFFFFFFu64, 0x0010000000000000u64, 0x7FEFFFFFFFFFFFFFu64, 0xFFEFFFFFFFFFFFFFu64, 0x7FF0000000000000u64, 0xFFF0000000000000u64, 0x7FF8000000000001u64, 0x7FF8123456789ABCu64, 0xFFF8000000000005u64, 0x3FF0000000000000u64, 0x3FF0000000000000u64, 0xBFF0000000000000u64, 0x4000000000000000u64, 0xFFFFFFFFFFFFFFFFu64, 0x0000000000000000u64, 0x5555555555555555u64, 0xAAAAAAAAAAAAAAAAu64]
+	// +0.0
+	// -0.0
+	// +0.0 again
+	// -0.0 again
+	// smallest positive subnormal (leading=63, trailing=0)
+	// reuse clamped leading=31 window
+	// xor zero-value after subnormal
+	// largest subnormal
+	// smallest positive normal
+	// max finite positive F64
+	// min finite negative F64
+	// +Inf
+	// -Inf
+	// quiet NaN payload 1
+	// quiet NaN payload 2
+	// negative NaN payload
+	// 1.0
+	// 1.0 repeat
+	// -1.0 (only sign bit flipped: leading=0, trailing=63)
+	// 2.0
+	// all-1s bit pattern (non-canonical NaN)
+	// all-0s bit pattern (64-bit full xor)
+	// alternating full-width xor
+	let n = bitPatterns.Len()
+	var i: I64 = 0
+	for i < n {
+		// Include duplicate timestamps (i == 3) and steady timestamps.
+		let ts = if i == 3 { 1002 } else { 1000 + i }
+		MustPush(t, var ring, ts, BitsToF64(bitPatterns[i]))
+		i += 1
+	}
+	MustVerify(t, ring)
+	var outTs = List[I64].New()
+	var outVals = List[F64].New()
+	let got = ring.QueryRange(0, 10000, var outTs, var outVals)
+	t.Equal(got, n, "all special floats retained")
+	i = 0
+	for i < n {
+		let expectedTs = if i == 3 { 1002 } else { 1000 + i }
+		t.Equal(outTs[i], expectedTs, "timestamp exact")
+		t.Equal(F64ToBits(outVals[i]), bitPatterns[i], "bit pattern exact")
+		i += 1
+	}
+
+	// Extreme I64 timestamps (wrapping mod 2^64 DoD).
+	var ext = MustNew(t, 2, 128)
+	MustPush(t, var ext, I64_MIN_VAL, 1.5)
+	MustPush(t, var ext, I64_MIN_VAL, -0.0)
+	MustPush(t, var ext, 0, 2.5)
+	MustPush(t, var ext, I64_MAX_VAL, 3.5)
+	MustVerify(t, ext)
+	outTs.Clear()
+	outVals.Clear()
+	let extGot = ext.QueryRange(I64_MIN_VAL, I64_MAX_VAL, var outTs, var outVals)
+	t.Equal(extGot, 4, "extreme timestamps retained")
+	t.Equal(outTs[0], I64_MIN_VAL)
+	t.Equal(outTs[1], I64_MIN_VAL)
+	t.Equal(outTs[2], 0)
+	t.Equal(outTs[3], I64_MAX_VAL)
+	t.Equal(F64ToBits(outVals[1]), 0x8000000000000000u64, "-0.0 preserved")
+}
+
+@Test
+fun TestDoDBoundaries(t: ^testing.Test) {
+	// Exercise every DoD encoding bucket and exact inclusive/exclusive boundary.
+	let dods: Slice[I64] = [0, 0, 1, -1, -63, 64, -64, 65, -255, 256, -256, 257, -2047, 2048, -2048, 2049, 1000000, -1000000]
+	var ring = MustNew(t, 2, 1024)
+	var expectedTs = List[I64].New()
+	var expectedVals = List[F64].New()
+	var ts: I64 = 1000000
+	var delta: I64 = 2000000
+	expectedTs.Push(ts)
+	expectedVals.Push(10.0)
+	MustPush(t, var ring, ts, 10.0)
+	var i: I64 = 0
+	for i < dods.Len() {
+		delta = delta + dods[i]
+		ts = ts + delta
+		let v = 10.0 + i as F64 * 0.125
+		expectedTs.Push(ts)
+		expectedVals.Push(v)
+		MustPush(t, var ring, ts, v)
+		i += 1
+	}
+	MustVerify(t, ring)
+	var outTs = List[I64].New()
+	var outVals = List[F64].New()
+	let got = ring.QueryRange(0, ts, var outTs, var outVals)
+	t.Equal(got, expectedTs.Len())
+	i = 0
+	for i < got {
+		t.Equal(outTs[i], expectedTs[i])
+		t.Equal(F64ToBits(outVals[i]), F64ToBits(expectedVals[i]))
+		i += 1
+	}
+}
+
+@Test
+fun TestQueryRangeExactBounds(t: ^testing.Test) {
+	var ring = MustNew(t, 8, 64)
+	var outTs = List[I64].New()
+	var outVals = List[F64].New()
+
+	// Empty ring.
+	t.Equal(ring.QueryRange(0, 100, var outTs, var outVals), 0)
+	t.Equal(ring.Stats().points, 0)
+	t.Equal(ring.Stats().ratio, 0.0)
+
+	// Push 100 points spanning multiple blocks.
+	var i: I64 = 0
+	for i < 100 {
+		MustPush(t, var ring, 1000 + i * 10, i as F64 * 0.5)
+		i += 1
+	}
+	MustVerify(t, ring)
+	t.Equal(ring.Stats().overwrittenBlocks, 0)
+
+	// Inverted range.
+	t.Equal(ring.QueryRange(1500, 1400, var outTs, var outVals), 0)
+	// Outside lower / upper bounds.
+	t.Equal(ring.QueryRange(0, 999, var outTs, var outVals), 0)
+	t.Equal(ring.QueryRange(1991, 5000, var outTs, var outVals), 0)
+	// Single point exact hit and miss.
+	outTs.Clear()
+	outVals.Clear()
+	t.Equal(ring.QueryRange(1000, 1000, var outTs, var outVals), 1)
+	t.Equal(outTs[0], 1000)
+	outTs.Clear()
+	outVals.Clear()
+	t.Equal(ring.QueryRange(1005, 1005, var outTs, var outVals), 0)
+	// Mid inclusive slice [1200, 1550] -> 1200, 1210, ..., 1550 (36 points).
+	outTs.Clear()
+	outVals.Clear()
+	let got = ring.QueryRange(1200, 1550, var outTs, var outVals)
+	t.Equal(got, 36)
+	t.Equal(outTs[0], 1200)
+	t.Equal(outTs[got - 1], 1550)
+	t.Equal(F64ToBits(outVals[0]), F64ToBits(10.0))
+	t.Equal(F64ToBits(outVals[got - 1]), F64ToBits(27.5))
+}
+
+// --- Differential test: EncodedBits fast codec vs naive List[Bool] reference ---
+
+fun RefPushBits(var bs: List[Bool], val: U64, n: I64) {
+	var i = n - 1
+	for i >= 0 {
+		bs.Push(val >> i as U64 & 1u64 != 0u64)
+		i -= 1
+	}
+}
+
+fun RefEncodeNext(var bs: List[Bool], tsMs: I64, valBits: U64, var st: GorillaState) {
+	let deltaU = tsMs as U64 - st.prevTs as U64
+	let dodU = deltaU - st.prevDelta
+	let dod = dodU as I64
+	if dod == 0 {
+		bs.Push(false)
+	} else if dod >= -63 && dod <= 64 {
+		bs.Push(true)
+		bs.Push(false)
+		RefPushBits(var bs, (dod + 63) as U64, 7)
+	} else if dod >= -255 && dod <= 256 {
+		bs.Push(true)
+		bs.Push(true)
+		bs.Push(false)
+		RefPushBits(var bs, (dod + 255) as U64, 9)
+	} else if dod >= -2047 && dod <= 2048 {
+		bs.Push(true)
+		bs.Push(true)
+		bs.Push(true)
+		bs.Push(false)
+		RefPushBits(var bs, (dod + 2047) as U64, 12)
+	} else {
+		bs.Push(true)
+		bs.Push(true)
+		bs.Push(true)
+		bs.Push(true)
+		RefPushBits(var bs, dodU, 64)
+	}
+	st.prevTs = tsMs
+	st.prevDelta = deltaU
+
+	let xor = valBits ^ st.prevValBits
+	if xor == 0u64 {
+		bs.Push(false)
+		return
+	}
+	bs.Push(true)
+	let leading = bits.LeadingZeros64(xor)
+	let trailing = bits.TrailingZeros64(xor)
+	if st.hasPrevWindow && leading >= st.prevLeading && trailing >= st.prevTrailing {
+		bs.Push(false)
+		let sigBits = 64 - st.prevLeading - st.prevTrailing
+		RefPushBits(var bs, xor >> st.prevTrailing as U64, sigBits)
+	} else {
+		bs.Push(true)
+		let lead = if leading > 31 { 31 } else { leading }
+		let sigBits = 64 - lead - trailing
+		RefPushBits(var bs, lead as U64, 5)
+		RefPushBits(var bs, (sigBits - 1) as U64, 6)
+		RefPushBits(var bs, xor >> trailing as U64, sigBits)
+		st.prevLeading = lead
+		st.prevTrailing = trailing
+		st.hasPrevWindow = true
+	}
+	st.prevValBits = valBits
+}
+
+@Test
+fun TestDifferentialAgainstNaiveBitArray(t: ^testing.Test) {
+	var rng: U64 = 0xDEADBEEFCAFEBABEu64
+	var ts: I64 = 100000
+	var prevBits: U64 = F64ToBits(42.0)
+	var fastSt = GorillaState.AfterFirst(ts, prevBits)
+	var refSt = GorillaState.AfterFirst(ts, prevBits)
+
+	var fastBuf = List[U8].WithCapacity(16384)
+	var k: I64 = 0
+	for k < 16384 {
+		fastBuf.Push(0u8)
+		k += 1
+	}
+	let firstRes = EncodeFirstPoint(ts, prevBits)
+	var fastBitPos = WriteEncodedBits(var fastBuf, 0, 0, firstRes.bits)
+	var refBits = List[Bool].WithCapacity(32768)
+	RefPushBits(var refBits, ts as U64, 64)
+	RefPushBits(var refBits, prevBits, 64)
+
+	var i: I64 = 0
+	for i < 500 {
+		let r1 = NextRand(var rng)
+		let r2 = NextRand(var rng)
+		let mode = (r1 % 5u64) as I64
+		let step = if mode == 0 {
+			100
+		} else if mode == 1 {
+			100 + ((r1 >> 8u64) % 50u64) as I64
+		} else if mode == 2 {
+			100 + ((r1 >> 8u64) % 240u64) as I64
+		} else if mode == 3 {
+			100 + ((r1 >> 8u64) % 1900u64) as I64
+		} else {
+			((r1 >> 8u64) % 100000u64) as I64
+		}
+		ts = ts + step
+		let valBits = if r2 % 4u64 == 0u64 {
+			prevBits
+		} else if r2 % 4u64 == 1u64 {
+			prevBits ^ r2 >> 4u64 & 0xFFu64
+		} else {
+			r2
+		}
+		prevBits = valBits
+
+		let res = EncodeNextPoint(ts, valBits, fastSt)
+		fastSt = res.state
+		fastBitPos = WriteEncodedBits(var fastBuf, 0, fastBitPos, res.bits)
+		RefEncodeNext(var refBits, ts, valBits, var refSt)
+		i += 1
+	}
+
+	t.Equal(fastBitPos, refBits.Len(), "bit length matches naive reference")
+	let slice = fastBuf.AsSlice()
+	var bitIdx: I64 = 0
+	for bitIdx < fastBitPos {
+		let actual = match ReadBitsFromSlice(slice, 0, bitIdx, fastBitPos, 1) {
+			.Some(v) => v != 0u64
+			.None => {
+				t.Fail("unexpected ReadBitsFromSlice EOF")
+				false
+			}
+		}
+		t.Equal(actual, refBits[bitIdx], "bit matches naive reference")
+		bitIdx += 1
+	}
+}
+
+// --- Layer 2: Adversarial & Error Handling Matrix ---
+
+@Test
+fun TestAdversarialErrors(t: ^testing.Test) {
+	// Invalid configurations.
+	AssertNewErrKind(t, TsdbRing.New(0, 64), .InvalidConfig, "blockCount=0")
+	AssertNewErrKind(t, TsdbRing.New(-4, 64), .InvalidConfig, "blockCount<0")
+	AssertNewErrKind(t, TsdbRing.New(4, 0), .InvalidConfig, "blockCapBytes=0")
+	AssertNewErrKind(t, TsdbRing.New(4, -16), .InvalidConfig, "blockCapBytes<0")
+	AssertNewErrKind(t, TsdbRing.New(I64_MAX_VAL, 2), .InvalidConfig, "overflow totalBytes")
+	AssertNewErrKind(t, TsdbRing.New(1024, 1024 * 1024), .InvalidConfig, "exceeds 256 MiB cap")
+
+	// Single point larger than block capacity -> .Full.
+	var tiny = MustNew(t, 2, 8)
+	AssertErrKind(t, tiny.Push(100, 1.0), .Full, "point > 8B block")
+	t.Equal(tiny.Stats().points, 0)
+	var tiny15 = MustNew(t, 2, 15)
+	AssertErrKind(t, tiny15.Push(100, 1.0), .Full, "point > 15B block")
+
+	// Exact 16B block fits 1 point per block and wraps cleanly.
+	var exact16 = MustNew(t, 2, 16)
+	MustPush(t, var exact16, 100, 1.0)
+	MustPush(t, var exact16, 200, 2.0)
+	MustPush(t, var exact16, 300, 3.0) // overwrites block 0
+	t.Equal(exact16.Stats().points, 2)
+	t.Equal(exact16.Stats().overwrittenBlocks, 1)
+	MustVerify(t, exact16)
+
+	// Out-of-order push must return .OutOfOrder without mutating ring state.
+	let beforeStats = exact16.Stats()
+	AssertErrKind(t, exact16.Push(299, 9.9), .OutOfOrder, "out-of-order before overwrite")
+	let afterStats = exact16.Stats()
+	t.Equal(afterStats.points, beforeStats.points)
+	t.Equal(afterStats.compressedBytes, beforeStats.compressedBytes)
+	t.Equal(afterStats.overwrittenBlocks, beforeStats.overwrittenBlocks)
+	var outTs = List[I64].New()
+	var outVals = List[F64].New()
+	t.Equal(exact16.QueryRange(0, 1000, var outTs, var outVals), 2)
+	t.Equal(outTs[0], 200)
+	t.Equal(outTs[1], 300)
+
+	// Corruption detection via Verify().
+	var corrupt = MustNew(t, 2, 64)
+	MustPush(t, var corrupt, 1000, 1.0)
+	MustPush(t, var corrupt, 1100, 2.5)
+	MustPush(t, var corrupt, 1200, 3.75)
+	corrupt.blocks[0].bitLen = corrupt.blocks[0].bitLen - 3
+	AssertErrKind(t, corrupt.Verify(), .Corrupt, "truncated bitLen detected")
+}
+
+@Test
+fun TestMultiWrapOverwriteIsolation(t: ^testing.Test) {
+	var ring = MustNew(t, 4, 64)
+	var rng: U64 = 0x123456789ABCDEF0u64
+	let total: I64 = 5000
+	var expectedTs = List[I64].WithCapacity(total)
+	var expectedBits = List[U64].WithCapacity(total)
+	var ts: I64 = 10000
+	var i: I64 = 0
+	for i < total {
+		let r = NextRand(var rng)
+		ts = ts + 1 + (r % 500u64) as I64
+		let bitsVal = if i % 3 == 0 { F64ToBits(i as F64 * 0.25) } else { r }
+		expectedTs.Push(ts)
+		expectedBits.Push(bitsVal)
+		MustPush(t, var ring, ts, BitsToF64(bitsVal))
+		i += 1
+	}
+	let stats = ring.Stats()
+	t.Assert(stats.overwrittenBlocks > 20, "multiple full wraps occurred")
+	t.Assert(stats.points > 0 && stats.points < total, "only tail blocks retained")
+	MustVerify(t, ring)
+
+	var outTs = List[I64].WithCapacity(stats.points)
+	var outVals = List[F64].WithCapacity(stats.points)
+	let got = ring.QueryRange(0, ts + 1, var outTs, var outVals)
+	t.Equal(got, stats.points, "query returns exact retained count")
+	let start = total - got
+	var k: I64 = 0
+	for k < got {
+		t.Equal(outTs[k], expectedTs[start + k], "no stale timestamp bleed")
+		t.Equal(F64ToBits(outVals[k]), expectedBits[start + k], "no stale value bleed")
+		k += 1
+	}
+}
+
+// --- Layer 3: 100,000 smooth telemetry stress test ---
+
+@Test
+fun TestStress100kSmoothTelemetry(t: ^testing.Test) {
+	let n: I64 = 100000
+	// 64 blocks * 16 KiB = 1 MiB fixed capacity (easily fits 100k compressed smooth points).
+	var ring = MustNew(t, 64, 16384)
+	var expectedTs = List[I64].WithCapacity(n)
+	var expectedBits = List[U64].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		let ts = SmoothTs(i)
+		let val = SmoothVal(i)
+		expectedTs.Push(ts)
+		expectedBits.Push(F64ToBits(val))
+		MustPush(t, var ring, ts, val)
+		i += 1
+	}
+	let stats = ring.Stats()
+	t.Equal(stats.points, n, "all 100k points retained")
+	t.Equal(stats.rawBytes, n * 16, "rawBytes exact")
+	t.Equal(stats.overwrittenBlocks, 0, "no overwrite for 100k smooth telemetry")
+	t.Assert(stats.ratio < 0.35, "compression ratio must be < 0.35 for smooth telemetry")
+	MustVerify(t, ring)
+
+	var outTs = List[I64].WithCapacity(n)
+	var outVals = List[F64].WithCapacity(n)
+	let got = ring.QueryRange(expectedTs[0], expectedTs[n - 1], var outTs, var outVals)
+	t.Equal(got, n, "full 100k range query count")
+	i = 0
+	for i < n {
+		t.Equal(outTs[i], expectedTs[i], "100k timestamp lossless")
+		t.Equal(F64ToBits(outVals[i]), expectedBits[i], "100k value bit-exact")
+		i += 1
+	}
+}
+
+@Test
+fun TestErrorToString(t: ^testing.Test) {
+	t.Equal(TsdbErrorKind.OutOfOrder.ToString(), "out of order")
+	t.Equal(TsdbErrorKind.InvalidConfig.ToString(), "invalid config")
+	t.Equal(TsdbErrorKind.Full.ToString(), "full")
+	t.Equal(TsdbErrorKind.Corrupt.ToString(), "corrupt")
+	t.Equal(TsdbError.New(.Full, "").ToString(), "full")
+	t.Equal(TsdbError.Corrupt("bad block").ToString(), "bad block")
+}

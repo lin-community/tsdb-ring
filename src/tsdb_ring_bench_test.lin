@@ -1,0 +1,172 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BenchNextRand(var state: U64) -> U64 {
+	var x = state
+	x = x ^ x << 13u64
+	x = x ^ x >> 7u64
+	x = x ^ x << 17u64
+	state = x
+	x
+}
+
+fun BenchSmoothVal(i: I64) -> F64 {
+	let bucket = i / 8
+	let wave = bucket % 40 - 20
+	let step = if i % 17 == 0 { i / 17 % 3 - 1 } else { 0 }
+	22.0 + (wave + step) as F64 * 0.25
+}
+
+fun BenchSmoothTs(i: I64) -> I64 {
+	let jitter = if i % 10 == 0 { 1 } else { 0 }
+	1700000000000 + i * 1000 + jitter
+}
+
+struct PushBenchState {
+	ring: TsdbRing
+	batch: I64
+}
+
+def PushBenchState {
+	fun RunSmooth(var self, n: I64) -> I64 {
+		let base = self.batch * n
+		var i: I64 = 0
+		for i < n {
+			let idx = base + i
+			match self.ring.Push(BenchSmoothTs(idx), BenchSmoothVal(i)) {
+				.Ok(_) => {}
+				.Err(_) => {
+					panic "Push failed"
+				}
+			}
+			i += 1
+		}
+		self.batch += 1
+		self.ring.Stats().points
+	}
+
+	fun RunRandom(var self, n: I64, vals: Slice[F64]) -> I64 {
+		let base = self.batch * n
+		var i: I64 = 0
+		for i < n {
+			let ts = 1700000000000 + (base + i) * 1000
+			match self.ring.Push(ts, vals[i]) {
+				.Ok(_) => {}
+				.Err(_) => {
+					panic "Push failed"
+				}
+			}
+			i += 1
+		}
+		self.batch += 1
+		self.ring.Stats().points
+	}
+}
+
+struct QueryBenchState {
+	ring: TsdbRing
+	fromTs: I64
+	toTs: I64
+	outTs: List[I64]
+	outVals: List[F64]
+}
+
+def QueryBenchState {
+	fun Run(var self) -> I64 {
+		self.outTs.Clear()
+		self.outVals.Clear()
+		self.ring.QueryRange(self.fromTs, self.toTs, var self.outTs, var self.outVals)
+	}
+}
+
+@Bench
+fun BenchPushSmooth10k(b: ^testing.Bench) {
+	let n: I64 = 10000
+	let ring = match TsdbRing.New(16, 16384) {
+		.Ok(r) => r
+		.Err(_) => {
+			panic "TsdbRing.New failed"
+		}
+	}
+	let state = box PushBenchState{ ring: ring; batch: 0 }
+	b.SetBytes(n * 16)
+	b.Iter(() => { b.Keep(state.RunSmooth(n)) })
+}
+
+@Bench
+fun BenchPushRandom10k(b: ^testing.Bench) {
+	let n: I64 = 10000
+	var rng: U64 = 0xCAFEBABE12345678u64
+	var vals = List[F64].WithCapacity(n)
+	var k: I64 = 0
+	for k < n {
+		vals.Push(BitsToF64(BenchNextRand(var rng)))
+		k += 1
+	}
+	let valSlice = vals.AsSlice()
+	let ring = match TsdbRing.New(16, 16384) {
+		.Ok(r) => r
+		.Err(_) => {
+			panic "TsdbRing.New failed"
+		}
+	}
+	let state = box PushBenchState{ ring: ring; batch: 0 }
+	b.SetBytes(n * 16)
+	b.Iter(() => { b.Keep(state.RunRandom(n, valSlice)) })
+}
+
+@Bench
+fun BenchQueryRange10k(b: ^testing.Bench) {
+	let n: I64 = 10000
+	var ring = match TsdbRing.New(16, 16384) {
+		.Ok(r) => r
+		.Err(_) => {
+			panic "TsdbRing.New failed"
+		}
+	}
+	var i: I64 = 0
+	for i < n {
+		match ring.Push(BenchSmoothTs(i), BenchSmoothVal(i)) {
+			.Ok(_) => {}
+			.Err(_) => {
+				panic "Push failed"
+			}
+		}
+		i += 1
+	}
+	let state = box QueryBenchState{
+		ring: ring
+		fromTs: BenchSmoothTs(0)
+		toTs: BenchSmoothTs(n - 1)
+		outTs: List[I64].WithCapacity(n)
+		outVals: List[F64].WithCapacity(n)
+	}
+	b.SetBytes(n * 16)
+	b.Iter(() => { b.Keep(state.Run()) })
+}
+
+@Bench
+fun BenchStats(b: ^testing.Bench) {
+	var ring = match TsdbRing.New(16, 16384) {
+		.Ok(r) => r
+		.Err(_) => {
+			panic "TsdbRing.New failed"
+		}
+	}
+	var i: I64 = 0
+	for i < 1000 {
+		match ring.Push(BenchSmoothTs(i), BenchSmoothVal(i)) {
+			.Ok(_) => {}
+			.Err(_) => {
+				panic "Push failed"
+			}
+		}
+		i += 1
+	}
+	b.Iter(() => {
+		let s = ring.Stats()
+		b.Keep(s.compressedBytes)
+		b.Keep(s.ratio)
+	})
+}

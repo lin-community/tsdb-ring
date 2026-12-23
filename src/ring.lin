@@ -1,0 +1,391 @@
+//! Fixed-capacity, zero-hot-path-allocation ring compression buffer for single-series telemetry.
+
+const I64_MAX: I64 = 9223372036854775807
+const MAX_TOTAL_BYTES: I64 = 268435456 // 256 MiB pre-allocation safety cap
+const RAW_BYTES_PER_POINT: I64 = 16
+
+/// Runtime statistics for a `TsdbRing`.
+pub struct TsdbStats {
+	pub points: I64
+	pub rawBytes: I64
+	pub compressedBytes: I64
+	pub ratio: F64
+	pub overwrittenBlocks: I64
+}
+
+struct BlockMeta {
+	used: Bool
+	points: I64
+	bitLen: I64
+	firstTs: I64
+	lastTs: I64
+	state: GorillaState
+}
+
+def BlockMeta {
+	@Inline
+	fun Empty() -> BlockMeta {
+		BlockMeta{
+			used: false
+			points: 0
+			bitLen: 0
+			firstTs: 0
+			lastTs: 0
+			state: GorillaState{
+				prevTs: 0
+				prevDelta: 0u64
+				prevValBits: 0u64
+				prevLeading: 0
+				prevTrailing: 0
+				hasPrevWindow: false
+			}
+		}
+	}
+}
+
+/// Fixed-capacity block ring buffer using Gorilla XOR `F64` and Delta-of-Delta timestamps.
+/// All backing storage is pre-allocated in `TsdbRing.New`; `Push`, `QueryRange`, and `Stats`
+/// perform zero heap allocations in the hot path (provided callers reuse `outTs` and `outVals`).
+pub struct TsdbRing {
+	blockCount: I64
+	blockCapBytes: I64
+	blockCapBits: I64
+	data: List[U8]
+	blocks: List[BlockMeta]
+	headIdx: I64
+	activeIdx: I64
+	usedBlocks: I64
+	hasAny: Bool
+	lastTs: I64
+	totalPoints: I64
+	totalCompressedBytes: I64
+	overwrittenBlocks: I64
+}
+
+@Inline
+fun BitsToBytes(bitLen: I64) -> I64 {
+	if bitLen <= 0 { return 0 }
+	bitLen + 7 >> 3
+}
+
+/// Writes the lowest `n` (`1 <= n <= 64`) MSB-first bits of `val` into `data` at `[baseByte, ...)`.
+/// When starting at a byte boundary (`bitOff == 0`), the entire byte is overwritten so stale bits
+/// from previous ring wraps can never bleed into the new block.
+@Inline
+fun WriteBitsToList(var data: List[U8], baseByte: I64, startBitPos: I64, val: U64, n: I64) -> I64 {
+	var rem = n
+	var pos = startBitPos
+	for rem > 0 {
+		let byteIdx = baseByte + (pos >> 3)
+		let bitOff = pos & 7
+		let space = 8 - bitOff
+		let take = if rem < space { rem } else { space }
+		let shift = rem - take
+		let chunk = (val >> shift as U64 & (1u64 << take as U64) - 1u64) as U8
+		let posInByte = space - take
+		if bitOff == 0 {
+			data[byteIdx] = chunk << posInByte as U8
+		} else {
+			let mask = ((1u32 << take as U32) - 1u32 << posInByte as U32) as U8
+			data[byteIdx] = data[byteIdx] & ~mask | chunk << posInByte as U8
+		}
+		pos += take
+		rem -= take
+	}
+	pos
+}
+
+/// Writes an `EncodedBits` buffer into `data` starting at `startBitPos`, returning the new bit offset.
+@Inline
+fun WriteEncodedBits(var data: List[U8], baseByte: I64, startBitPos: I64, enc: EncodedBits) -> I64 {
+	var pos = startBitPos
+	let n = enc.bitLen
+	if n <= 64 {
+		return WriteBitsToList(var data, baseByte, pos, enc.w0 >> (64 - n) as U64, n)
+	}
+	pos = WriteBitsToList(var data, baseByte, pos, enc.w0, 64)
+	if n <= 128 {
+		let rem = n - 64
+		return WriteBitsToList(var data, baseByte, pos, enc.w1 >> (64 - rem) as U64, rem)
+	}
+	pos = WriteBitsToList(var data, baseByte, pos, enc.w1, 64)
+	let rem = n - 128
+	WriteBitsToList(var data, baseByte, pos, enc.w2 >> (64 - rem) as U64, rem)
+}
+
+def TsdbRing {
+	/// Allocates a new ring compression buffer with `blockCount` blocks of `blockCapBytes` bytes each.
+	/// Returns `.InvalidConfig` if dimensions are non-positive, overflow `I64`, or exceed the 256 MiB safety cap.
+	/// Note: `blockCapBytes` in `1..15` is accepted; subsequent `Push` calls return `.Full` because an
+	/// initial uncompressed point requires 16 bytes.
+	pub fun New(blockCount: I64, blockCapBytes: I64) -> TsdbRing ! TsdbError {
+		if blockCount <= 0 || blockCapBytes <= 0 {
+			return .Err(TsdbError.InvalidConfig("blockCount and blockCapBytes must be positive"))
+		}
+		if blockCount > MAX_TOTAL_BYTES / blockCapBytes {
+			return .Err(TsdbError.InvalidConfig("ring buffer size exceeds 256 MiB safety limit"))
+		}
+		if blockCapBytes > I64_MAX / 8 {
+			return .Err(TsdbError.InvalidConfig("blockCapBytes overflows bit capacity"))
+		}
+		let totalBytes = blockCount * blockCapBytes
+		var data = List[U8].WithCapacity(totalBytes)
+		var i: I64 = 0
+		for i < totalBytes {
+			data.Push(0u8)
+			i += 1
+		}
+		var blocks = List[BlockMeta].WithCapacity(blockCount)
+		var j: I64 = 0
+		for j < blockCount {
+			blocks.Push(BlockMeta.Empty())
+			j += 1
+		}
+		.Ok(TsdbRing{
+			blockCount: blockCount
+			blockCapBytes: blockCapBytes
+			blockCapBits: blockCapBytes * 8
+			data: data
+			blocks: blocks
+			headIdx: 0
+			activeIdx: 0
+			usedBlocks: 0
+			hasAny: false
+			lastTs: 0
+			totalPoints: 0
+			totalCompressedBytes: 0
+			overwrittenBlocks: 0
+		})
+	}
+
+	/// Appends `(tsMs, value)` to the ring buffer, compressing in-place.
+	/// Timestamps must be monotonically non-decreasing (`tsMs >= lastTs`); earlier timestamps return `.OutOfOrder`
+	/// without modifying buffer state. If a single point cannot fit in an empty block, returns `.Full`.
+	pub fun Push(var self, tsMs: I64, value: F64) -> Unit ! TsdbError {
+		if self.blockCapBytes < FIRST_POINT_BYTES {
+			return .Err(TsdbError.Full("single point (16 bytes) exceeds block capacity"))
+		}
+		if self.hasAny && tsMs < self.lastTs {
+			return .Err(TsdbError.OutOfOrder("timestamp is earlier than latest ingested point"))
+		}
+		let valBits = F64ToBits(value)
+
+		// Very first point ever written into the ring.
+		if self.usedBlocks == 0 {
+			let enc = EncodeFirstPoint(tsMs, valBits)
+			let newBitLen = WriteEncodedBits(var self.data, 0, 0, enc.bits)
+			let bytesUsed = BitsToBytes(newBitLen)
+			self.blocks[0] = BlockMeta{
+				used: true
+				points: 1
+				bitLen: newBitLen
+				firstTs: tsMs
+				lastTs: tsMs
+				state: enc.state
+			}
+			self.headIdx = 0
+			self.activeIdx = 0
+			self.usedBlocks = 1
+			self.hasAny = true
+			self.lastTs = tsMs
+			self.totalPoints = 1
+			self.totalCompressedBytes = bytesUsed
+			return .Ok(.())
+		}
+
+		// Try appending to the active block.
+		let curIdx = self.activeIdx
+		var cur = self.blocks[curIdx]
+		let nextEnc = EncodeNextPoint(tsMs, valBits, cur.state)
+		if nextEnc.bits.bitLen <= self.blockCapBits - cur.bitLen {
+			let baseByte = curIdx * self.blockCapBytes
+			let oldBytes = BitsToBytes(cur.bitLen)
+			let newBitLen = WriteEncodedBits(var self.data, baseByte, cur.bitLen, nextEnc.bits)
+			let newBytes = BitsToBytes(newBitLen)
+			cur.points += 1
+			cur.bitLen = newBitLen
+			cur.lastTs = tsMs
+			cur.state = nextEnc.state
+			self.blocks[curIdx] = cur
+			self.lastTs = tsMs
+			self.totalPoints += 1
+			self.totalCompressedBytes += newBytes - oldBytes
+			return .Ok(.())
+		}
+
+		// Active block is full: roll to the next block slot (overwriting the oldest block if ring is full).
+		var nextIdx = curIdx + 1
+		if nextIdx >= self.blockCount {
+			nextIdx = 0
+		}
+		if self.usedBlocks == self.blockCount {
+			let old = self.blocks[nextIdx]
+			if old.used {
+				self.totalPoints -= old.points
+				self.totalCompressedBytes -= BitsToBytes(old.bitLen)
+				self.overwrittenBlocks += 1
+			}
+			self.headIdx = nextIdx + 1
+			if self.headIdx >= self.blockCount {
+				self.headIdx = 0
+			}
+		} else {
+			self.usedBlocks += 1
+		}
+
+		let firstEnc = EncodeFirstPoint(tsMs, valBits)
+		let baseByte = nextIdx * self.blockCapBytes
+		let newBitLen = WriteEncodedBits(var self.data, baseByte, 0, firstEnc.bits)
+		let newBytes = BitsToBytes(newBitLen)
+		self.blocks[nextIdx] = BlockMeta{
+			used: true
+			points: 1
+			bitLen: newBitLen
+			firstTs: tsMs
+			lastTs: tsMs
+			state: firstEnc.state
+		}
+		self.activeIdx = nextIdx
+		self.hasAny = true
+		self.lastTs = tsMs
+		self.totalPoints += 1
+		self.totalCompressedBytes += newBytes
+		.Ok(.())
+	}
+
+	/// Queries all retained points with `fromMs <= ts <= toMs`, appending results to `outTs` and `outVals`.
+	/// Callers reusing output lists across queries should call `Clear()` before invoking `QueryRange`.
+	/// Returns the number of matching points appended.
+	pub fun QueryRange(self, fromMs: I64, toMs: I64, var outTs: List[I64], var outVals: List[F64]) -> I64 {
+		if fromMs > toMs || self.usedBlocks == 0 { return 0 }
+		let slice = self.data.AsSlice()
+		var matched: I64 = 0
+		var b: I64 = 0
+		var idx = self.headIdx
+		for b < self.usedBlocks {
+			let meta = self.blocks[idx]
+			if meta.used && meta.points > 0 {
+				if meta.firstTs > toMs { break }
+				if meta.lastTs >= fromMs {
+					let baseByte = idx * self.blockCapBytes
+					let firstOpt = DecodeFirstPoint(slice, baseByte, meta.bitLen)
+					match firstOpt {
+						.Some(first) => {
+							if first.tsMs > toMs { break }
+							if first.tsMs >= fromMs {
+								outTs.Push(first.tsMs)
+								outVals.Push(BitsToF64(first.valBits))
+								matched += 1
+							}
+							var pos = first.nextBitPos
+							var st = first.nextState
+							var p: I64 = 1
+							for p < meta.points {
+								let ptOpt = DecodeNextPoint(slice, baseByte, pos, meta.bitLen, st)
+								match ptOpt {
+									.Some(pt) => {
+										if pt.tsMs > toMs { return matched }
+										if pt.tsMs >= fromMs {
+											outTs.Push(pt.tsMs)
+											outVals.Push(BitsToF64(pt.valBits))
+											matched += 1
+										}
+										pos = pt.nextBitPos
+										st = pt.nextState
+										p += 1
+									}
+									.None => {
+										break
+									}
+								}
+							}
+						}
+						.None => {}
+					}
+				}
+			}
+			idx += 1
+			if idx >= self.blockCount {
+				idx = 0
+			}
+			b += 1
+		}
+		matched
+	}
+
+	/// Returns current O(1) compression and retention statistics.
+	@NoGC
+	pub fun Stats(self) -> TsdbStats {
+		let rawBytes = self.totalPoints * RAW_BYTES_PER_POINT
+		let ratio = if rawBytes == 0 { 0.0 } else { self.totalCompressedBytes as F64 / rawBytes as F64 }
+		TsdbStats{
+			points: self.totalPoints
+			rawBytes: rawBytes
+			compressedBytes: self.totalCompressedBytes
+			ratio: ratio
+			overwrittenBlocks: self.overwrittenBlocks
+		}
+	}
+
+	/// Validates integrity of all active blocks by decoding every compressed bitstream and checking
+	/// point counts, exact consumed bit lengths, and boundary timestamps against metadata.
+	pub fun Verify(self) -> Unit ! TsdbError {
+		let slice = self.data.AsSlice()
+		var sumPoints: I64 = 0
+		var sumBytes: I64 = 0
+		var b: I64 = 0
+		var idx = self.headIdx
+		for b < self.usedBlocks {
+			let meta = self.blocks[idx]
+			if !meta.used || meta.points <= 0 || meta.bitLen < 128 || meta.bitLen > self.blockCapBits {
+				return .Err(TsdbError.Corrupt("invalid block metadata"))
+			}
+			let baseByte = idx * self.blockCapBytes
+			let first = match DecodeFirstPoint(slice, baseByte, meta.bitLen) {
+				.Some(v) => v
+				.None => {
+					return .Err(TsdbError.Corrupt("failed to decode block first point"))
+				}
+			}
+			if first.tsMs != meta.firstTs {
+				return .Err(TsdbError.Corrupt("block first timestamp mismatch"))
+			}
+			var pos = first.nextBitPos
+			var st = first.nextState
+			var lastTs = first.tsMs
+			var p: I64 = 1
+			for p < meta.points {
+				let pt = match DecodeNextPoint(slice, baseByte, pos, meta.bitLen, st) {
+					.Some(v) => v
+					.None => {
+						return .Err(TsdbError.Corrupt("truncated or corrupt compressed point"))
+					}
+				}
+				if pt.tsMs < lastTs {
+					return .Err(TsdbError.Corrupt("non-monotonic timestamp inside block"))
+				}
+				lastTs = pt.tsMs
+				pos = pt.nextBitPos
+				st = pt.nextState
+				p += 1
+			}
+			if lastTs != meta.lastTs {
+				return .Err(TsdbError.Corrupt("block last timestamp mismatch"))
+			}
+			if pos != meta.bitLen {
+				return .Err(TsdbError.Corrupt("block bit length mismatch"))
+			}
+			sumPoints += meta.points
+			sumBytes += BitsToBytes(meta.bitLen)
+			idx += 1
+			if idx >= self.blockCount {
+				idx = 0
+			}
+			b += 1
+		}
+		if sumPoints != self.totalPoints || sumBytes != self.totalCompressedBytes {
+			return .Err(TsdbError.Corrupt("ring aggregate stats mismatch"))
+		}
+		.Ok(.())
+	}
+}

@@ -1,0 +1,10 @@
+[package]
+name = "tsdb-ring"
+version = "0.1.0"
+lin = ">=0.20.0"
+entry = "src"
+description = "Pure-Lin, zero-dependency, @NoGC fixed-capacity ring compression buffer for edge time-series using Gorilla XOR F64 and Delta-of-Delta timestamps."
+description_zh = "纯 Lin 零依赖 @NoGC 边缘时序定长环形压缩缓冲库（Gorilla XOR F64 + Delta-of-Delta 时间戳变长编码）。"
+license = "Apache-2.0"
+
+[dependencies]
