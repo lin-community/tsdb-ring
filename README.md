@@ -8,7 +8,7 @@ Pure-Lin, zero-dependency, fixed-capacity ring compression buffer for single-ser
 - **Block ring overwrite**: When the active block fills, the ring rotates to the next block slot and overwrites the oldest block cleanly with zero stale-bit bleed.
 - **`@NoGC` codec core**: `src/bits.lin` carries `@file:NoGC` with stack-allocated `EncodedBits` (no heap buffers, no FFI).
 
-Built for [Lin](https://github.com/linlang-dev/lin) `>= 0.20.0`.
+Built for [Lin](https://github.com/linlang-dev/lin) `>= 0.21.0`.
 
 ## Quick Start
 
@@ -65,7 +65,7 @@ Measured with `lin bench . --samples 5 --time 200ms` on `lin 0.20.2` (`aarch64-m
 ## Known Limitations
 
 - Single-series, fixed-capacity in-memory buffer only; out-of-order ingestion and SQL queries are not supported.
-- Full `lin check --bare --deny-warnings` CI gating is deferred on `Lin 0.20.2` due to upstream `#ISSUE-048` (hosted `--bare` still injects `@file:Bare` with `HAS_GC=true`); the codec module is verified with `@file:NoGC` and 0-alloc `@Bench` measurements instead.
+- Under `--bare`, `src/ring.lin` is gated with `@file:When(BuildTarget.HAS_GC)` while the `@file:NoGC` codec (`src/bits.lin`) and errors (`src/errors.lin`) pass `lin check --bare --deny-warnings .` directly.
 - `F64ToBits` / `BitsToF64` use `core.mem.BitCast` inside `src/bits.lin` because `Lin 0.20.2` does not expose a safe `F64.ToBits()` primitive; this is pure value bit-reinterpretation with zero pointers and zero FFI.
 
 ## License

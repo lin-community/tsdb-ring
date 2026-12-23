@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  LIN_VERSION: "0.20.2"
+  LIN_VERSION: "0.21.0"
 
 jobs:
   check:
@@ -49,6 +49,9 @@ jobs:
 
       - name: Static check (deny warnings)
         run: lin check --deny-warnings .
+
+      - name: Bare-metal check (deny warnings)
+        run: lin check --bare --deny-warnings .
 
       - name: Run tests
         run: lin test --no-cache -v .

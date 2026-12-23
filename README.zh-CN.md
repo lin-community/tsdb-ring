@@ -8,7 +8,7 @@
 - **分块环形覆写**：当前块写满后轮转至下一块槽位，并干净覆写最老块（字节边界重写，旧块比特绝不串入新块）。
 - **`@NoGC` 编解码核心**：`src/bits.lin` 标注 `@file:NoGC`，基于栈上 `EncodedBits` 位缓冲实现，零 FFI。
 
-适配 [Lin](https://github.com/linlang-dev/lin) `>= 0.20.0`。
+适配 [Lin](https://github.com/linlang-dev/lin) `>= 0.21.0`。
 
 ## 快速上手
 
@@ -65,7 +65,7 @@ fun Example() -> Unit ! tsdb_ring.TsdbError {
 ## 已知限制（Known Limitations）
 
 - 仅支持单序列定长内存环形缓冲；不支持乱序补点与 SQL 查询引擎。
-- 受上游 `Lin 0.20.2` `#ISSUE-048` 影响（宿主 `lin check --bare` 仍误保留 `HAS_GC=true`），CI 暂未启用 `--bare` 门禁，改由 `@file:NoGC` 注解与 0 分配 `@Bench` 实测验证。
+- 在 `--bare` 模式下，`src/ring.lin` 通过 `@file:When(BuildTarget.HAS_GC)` 隔离；`@file:NoGC` 编解码核心（`src/bits.lin`）与错误类型（`src/errors.lin`）直接通过 `lin check --bare --deny-warnings .`。
 - `Lin 0.20.2` 尚未提供安全的 `F64.ToBits()` 原语，`src/bits.lin` 中的 `F64ToBits`/`BitsToF64` 使用 `core.mem.BitCast` 进行纯值位重解释（零裸指针、零 FFI）。
 
 ## 许可证
