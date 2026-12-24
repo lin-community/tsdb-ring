@@ -1,0 +1,329 @@
+//! Zero-GC, portable `core.simd.F64x2`-accelerated window aggregation (`Sum`, `Min`, `Max`, `Avg`).
+//! Preserves exact cross-target IEEE-754 `NaN` and `±Inf` propagation semantics.
+@file:NoGC
+
+import core.math
+import core.simd
+
+/// Result of a single-pass window aggregation over a non-empty `Slice[F64]`.
+pub struct WindowAgg {
+	pub count: I64
+	pub sum: F64
+	pub min: F64
+	pub max: F64
+	pub avg: F64
+}
+
+@Inline
+fun MinScalarExact(values: Slice[F64]) -> F64 {
+	var acc = values[0]
+	var i: I64 = 1
+	let n = values.Len()
+	for i < n {
+		acc = math.Min(acc, values[i])
+		i += 1
+	}
+	acc
+}
+
+@Inline
+fun MaxScalarExact(values: Slice[F64]) -> F64 {
+	var acc = values[0]
+	var i: I64 = 1
+	let n = values.Len()
+	for i < n {
+		acc = math.Max(acc, values[i])
+		i += 1
+	}
+	acc
+}
+
+fun AggregateScalarExact(values: Slice[F64]) -> WindowAgg {
+	let n = values.Len()
+	var sum = values[0]
+	var minV = values[0]
+	var maxV = values[0]
+	var i: I64 = 1
+	for i < n {
+		let v = values[i]
+		sum = sum + v
+		minV = math.Min(minV, v)
+		maxV = math.Max(maxV, v)
+		i += 1
+	}
+	WindowAgg{
+		count: n
+		sum: sum
+		min: minV
+		max: maxV
+		avg: sum / n as F64
+	}
+}
+
+// SAFETY: caller must guarantee `p` points to at least `count` contiguous readable `F64` elements (`count >= 2`).
+unsafe fun SumF64SimdRaw(p: *F64, count: I64) -> F64 {
+	var acc0 = simd.F64x2.Zero()
+	var acc1 = simd.F64x2.Zero()
+	var i: I64 = 0
+	let vec4End = count - (count & 3)
+	for i < vec4End {
+		// SAFETY: `i + 3 < count`, so both 2-lane loads `[i, i+2)` and `[i+2, i+4)` are within `[0, count)`.
+		unsafe {
+			acc0 = acc0 + simd.F64x2.Load(p + i)
+			acc1 = acc1 + simd.F64x2.Load(p + i + 2)
+		}
+		i += 4
+	}
+	if i + 2 <= count {
+		// SAFETY: `i + 2 <= count`, so the 2-lane load `[i, i+2)` is within `[0, count)`.
+		unsafe {
+			acc0 = acc0 + simd.F64x2.Load(p + i)
+		}
+		i += 2
+	}
+	var sum = (acc0 + acc1).Sum()
+	for i < count {
+		// SAFETY: `i < count`, so `p + i` points to a readable element within `[0, count)`.
+		unsafe {
+			sum = sum + *(p + i)
+		}
+		i += 1
+	}
+	sum
+}
+
+// SAFETY: caller must guarantee `p` points to at least `count` contiguous readable `F64` elements (`count >= 2`).
+unsafe fun MinF64SimdRaw(p: *F64, count: I64) -> F64 {
+	// SAFETY: `count >= 2`, so `p + 0` is in bounds and readable.
+	let first = unsafe *p
+	var vmin0 = simd.F64x2.Splat(first)
+	var vmin1 = vmin0
+	// Track running sum so any NaN (or mixed ±Inf) triggers the exact cross-target scalar fallback.
+	var vcheck0 = simd.F64x2.Zero()
+	var vcheck1 = simd.F64x2.Zero()
+	var i: I64 = 0
+	let vec4End = count - (count & 3)
+	for i < vec4End {
+		// SAFETY: `i + 3 < count`, so both 2-lane loads `[i, i+2)` and `[i+2, i+4)` are within `[0, count)`.
+		unsafe {
+			let v0 = simd.F64x2.Load(p + i)
+			let v1 = simd.F64x2.Load(p + i + 2)
+			vmin0 = vmin0.Min(v0)
+			vmin1 = vmin1.Min(v1)
+			vcheck0 = vcheck0 + v0
+			vcheck1 = vcheck1 + v1
+		}
+		i += 4
+	}
+	if i + 2 <= count {
+		// SAFETY: `i + 2 <= count`, so the 2-lane load `[i, i+2)` is within `[0, count)`.
+		unsafe {
+			let v = simd.F64x2.Load(p + i)
+			vmin0 = vmin0.Min(v)
+			vcheck0 = vcheck0 + v
+		}
+		i += 2
+	}
+	let vmin = vmin0.Min(vmin1)
+	var minV = math.Min(vmin.x0, vmin.x1)
+	var check = (vcheck0 + vcheck1).Sum()
+	for i < count {
+		// SAFETY: `i < count`, so `p + i` points to a readable element within `[0, count)`.
+		unsafe {
+			let v = *(p + i)
+			minV = math.Min(minV, v)
+			check = check + v
+		}
+		i += 1
+	}
+	if math.IsNaN(check) { return check }
+	minV
+}
+
+// SAFETY: caller must guarantee `p` points to at least `count` contiguous readable `F64` elements (`count >= 2`).
+unsafe fun MaxF64SimdRaw(p: *F64, count: I64) -> F64 {
+	// SAFETY: `count >= 2`, so `p + 0` is in bounds and readable.
+	let first = unsafe *p
+	var vmax0 = simd.F64x2.Splat(first)
+	var vmax1 = vmax0
+	// Track running sum so any NaN (or mixed ±Inf) triggers the exact cross-target scalar fallback.
+	var vcheck0 = simd.F64x2.Zero()
+	var vcheck1 = simd.F64x2.Zero()
+	var i: I64 = 0
+	let vec4End = count - (count & 3)
+	for i < vec4End {
+		// SAFETY: `i + 3 < count`, so both 2-lane loads `[i, i+2)` and `[i+2, i+4)` are within `[0, count)`.
+		unsafe {
+			let v0 = simd.F64x2.Load(p + i)
+			let v1 = simd.F64x2.Load(p + i + 2)
+			vmax0 = vmax0.Max(v0)
+			vmax1 = vmax1.Max(v1)
+			vcheck0 = vcheck0 + v0
+			vcheck1 = vcheck1 + v1
+		}
+		i += 4
+	}
+	if i + 2 <= count {
+		// SAFETY: `i + 2 <= count`, so the 2-lane load `[i, i+2)` is within `[0, count)`.
+		unsafe {
+			let v = simd.F64x2.Load(p + i)
+			vmax0 = vmax0.Max(v)
+			vcheck0 = vcheck0 + v
+		}
+		i += 2
+	}
+	let vmax = vmax0.Max(vmax1)
+	var maxV = math.Max(vmax.x0, vmax.x1)
+	var check = (vcheck0 + vcheck1).Sum()
+	for i < count {
+		// SAFETY: `i < count`, so `p + i` points to a readable element within `[0, count)`.
+		unsafe {
+			let v = *(p + i)
+			maxV = math.Max(maxV, v)
+			check = check + v
+		}
+		i += 1
+	}
+	if math.IsNaN(check) { return check }
+	maxV
+}
+
+// SAFETY: caller must guarantee `p` points to at least `count` contiguous readable `F64` elements (`count >= 2`).
+unsafe fun AggregateF64SimdRaw(p: *F64, count: I64) -> WindowAgg {
+	// SAFETY: `count >= 2`, so `p + 0` is in bounds and readable.
+	let first = unsafe *p
+	var vsum0 = simd.F64x2.Zero()
+	var vsum1 = simd.F64x2.Zero()
+	var vmin0 = simd.F64x2.Splat(first)
+	var vmin1 = vmin0
+	var vmax0 = vmin0
+	var vmax1 = vmin0
+	var i: I64 = 0
+	let vec4End = count - (count & 3)
+	for i < vec4End {
+		// SAFETY: `i + 3 < count`, so both 2-lane loads `[i, i+2)` and `[i+2, i+4)` are within `[0, count)`.
+		unsafe {
+			let v0 = simd.F64x2.Load(p + i)
+			let v1 = simd.F64x2.Load(p + i + 2)
+			vsum0 = vsum0 + v0
+			vsum1 = vsum1 + v1
+			vmin0 = vmin0.Min(v0)
+			vmin1 = vmin1.Min(v1)
+			vmax0 = vmax0.Max(v0)
+			vmax1 = vmax1.Max(v1)
+		}
+		i += 4
+	}
+	if i + 2 <= count {
+		// SAFETY: `i + 2 <= count`, so the 2-lane load `[i, i+2)` is within `[0, count)`.
+		unsafe {
+			let v = simd.F64x2.Load(p + i)
+			vsum0 = vsum0 + v
+			vmin0 = vmin0.Min(v)
+			vmax0 = vmax0.Max(v)
+		}
+		i += 2
+	}
+	var sum = (vsum0 + vsum1).Sum()
+	let vmin = vmin0.Min(vmin1)
+	let vmax = vmax0.Max(vmax1)
+	var minV = math.Min(vmin.x0, vmin.x1)
+	var maxV = math.Max(vmax.x0, vmax.x1)
+	for i < count {
+		// SAFETY: `i < count`, so `p + i` points to a readable element within `[0, count)`.
+		unsafe {
+			let v = *(p + i)
+			sum = sum + v
+			minV = math.Min(minV, v)
+			maxV = math.Max(maxV, v)
+		}
+		i += 1
+	}
+	WindowAgg{
+		count: count
+		sum: sum
+		min: minV
+		max: maxV
+		avg: sum / count as F64
+	}
+}
+
+/// Computes the sum of all elements in `values` using `core.simd.F64x2` with a scalar tail loop.
+/// Returns `0.0` for an empty slice and preserves IEEE-754 `NaN`/`±Inf` propagation.
+pub fun WindowSum(values: Slice[F64]) -> F64 {
+	let n = values.Len()
+	if n == 0 { return 0.0 }
+	if n == 1 { return values[0] }
+	fixed (values) {
+		// SAFETY: `values` is pinned for this scope with length `n >= 2`; `AsPtr()` stays valid for `[0, n)`.
+		unsafe {
+			SumF64SimdRaw(values.AsPtr(), n)
+		}
+	}
+}
+
+/// Computes the minimum element of `values` using `core.simd.F64x2` with a scalar tail loop.
+/// Returns `.None` for an empty slice; propagates `NaN` symmetrically across targets.
+pub fun WindowMin(values: Slice[F64]) -> ?F64 {
+	let n = values.Len()
+	if n == 0 { return .None }
+	if n == 1 { return .Some(values[0]) }
+	let res = fixed (values) {
+		// SAFETY: `values` is pinned for this scope with length `n >= 2`; `AsPtr()` stays valid for `[0, n)`.
+		unsafe {
+			MinF64SimdRaw(values.AsPtr(), n)
+		}
+	}
+	if math.IsNaN(res) { return .Some(MinScalarExact(values)) }
+	.Some(res)
+}
+
+/// Computes the maximum element of `values` using `core.simd.F64x2` with a scalar tail loop.
+/// Returns `.None` for an empty slice; propagates `NaN` symmetrically across targets.
+pub fun WindowMax(values: Slice[F64]) -> ?F64 {
+	let n = values.Len()
+	if n == 0 { return .None }
+	if n == 1 { return .Some(values[0]) }
+	let res = fixed (values) {
+		// SAFETY: `values` is pinned for this scope with length `n >= 2`; `AsPtr()` stays valid for `[0, n)`.
+		unsafe {
+			MaxF64SimdRaw(values.AsPtr(), n)
+		}
+	}
+	if math.IsNaN(res) { return .Some(MaxScalarExact(values)) }
+	.Some(res)
+}
+
+/// Computes the arithmetic mean of `values` using `core.simd.F64x2` with a scalar tail loop.
+/// Returns `.None` for an empty slice and preserves IEEE-754 `NaN`/`±Inf` propagation.
+pub fun WindowAvg(values: Slice[F64]) -> ?F64 {
+	let n = values.Len()
+	if n == 0 { return .None }
+	if n == 1 { return .Some(values[0]) }
+	.Some(WindowSum(values) / n as F64)
+}
+
+/// Computes `count`, `sum`, `min`, `max`, and `avg` in a single `core.simd.F64x2` pass.
+/// Returns `.None` for an empty slice and preserves exact IEEE-754 `NaN`/`±Inf` semantics.
+pub fun WindowAggregate(values: Slice[F64]) -> ?WindowAgg {
+	let n = values.Len()
+	if n == 0 { return .None }
+	if n == 1 {
+		let v = values[0]
+		return .Some(WindowAgg{
+			count: 1
+			sum: v
+			min: v
+			max: v
+			avg: v
+		})
+	}
+	let agg = fixed (values) {
+		// SAFETY: `values` is pinned for this scope with length `n >= 2`; `AsPtr()` stays valid for `[0, n)`.
+		unsafe {
+			AggregateF64SimdRaw(values.AsPtr(), n)
+		}
+	}
+	if math.IsNaN(agg.sum) { return .Some(AggregateScalarExact(values)) }
+	.Some(agg)
+}

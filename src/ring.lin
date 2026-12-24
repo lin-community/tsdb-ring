@@ -314,6 +314,17 @@ def TsdbRing {
 		matched
 	}
 
+	/// Queries all retained points with `fromMs <= ts <= toMs` and computes `count`, `sum`, `min`, `max`, `avg`
+	/// in a single `core.simd.F64x2` aggregation pass. Clears `scratchTs` and `scratchVals` before reuse so
+	/// callers can keep hot-path heap allocations at zero. Returns `.None` when no points match.
+	pub fun AggregateRange(self, fromMs: I64, toMs: I64, var scratchTs: List[I64], var scratchVals: List[F64]) -> ?WindowAgg {
+		scratchTs.Clear()
+		scratchVals.Clear()
+		let matched = self.QueryRange(fromMs, toMs, var scratchTs, var scratchVals)
+		if matched == 0 { return .None }
+		WindowAggregate(scratchVals.AsSlice())
+	}
+
 	/// Returns current O(1) compression and retention statistics.
 	@NoGC
 	pub fun Stats(self) -> TsdbStats {

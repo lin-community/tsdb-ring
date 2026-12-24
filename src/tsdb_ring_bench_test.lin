@@ -1,5 +1,6 @@
 @file:When(BuildTarget.IS_TEST)
 
+import core.math
 import std.testing
 
 fun BenchNextRand(var state: U64) -> U64 {
@@ -168,5 +169,116 @@ fun BenchStats(b: ^testing.Bench) {
 		let s = ring.Stats()
 		b.Keep(s.compressedBytes)
 		b.Keep(s.ratio)
+	})
+}
+
+fun BenchScalarSum(vals: Slice[F64]) -> F64 {
+	var sum = 0.0
+	var i: I64 = 0
+	let n = vals.Len()
+	for i < n {
+		sum = sum + vals[i]
+		i += 1
+	}
+	sum
+}
+
+fun BenchScalarAgg(vals: Slice[F64]) -> WindowAgg {
+	let n = vals.Len()
+	var sum = 0.0
+	var minV = vals[0]
+	var maxV = vals[0]
+	var i: I64 = 0
+	for i < n {
+		let v = vals[i]
+		sum = sum + v
+		minV = math.Min(minV, v)
+		maxV = math.Max(maxV, v)
+		i += 1
+	}
+	WindowAgg{
+		count: n
+		sum: sum
+		min: minV
+		max: maxV
+		avg: sum / n as F64
+	}
+}
+
+fun MakeBenchValues(n: I64) -> List[F64] {
+	var vals = List[F64].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		vals.Push(BenchSmoothVal(i))
+		i += 1
+	}
+	vals
+}
+
+@Bench
+fun BenchWindowSumScalar10k(b: ^testing.Bench) {
+	let n: I64 = 10000
+	let vals = MakeBenchValues(n)
+	let s = vals.AsSlice()
+	b.SetBytes(n * 8)
+	b.Iter(() => { b.Keep(BenchScalarSum(s)) })
+}
+
+@Bench
+fun BenchWindowSumSimd10k(b: ^testing.Bench) {
+	let n: I64 = 10000
+	let vals = MakeBenchValues(n)
+	let s = vals.AsSlice()
+	b.SetBytes(n * 8)
+	b.Iter(() => { b.Keep(WindowSum(s)) })
+}
+
+@Bench
+fun BenchWindowMinSimd10k(b: ^testing.Bench) {
+	let n: I64 = 10000
+	let vals = MakeBenchValues(n)
+	let s = vals.AsSlice()
+	b.SetBytes(n * 8)
+	b.Iter(() => { b.Keep(WindowMin(s) ?? 0.0) })
+}
+
+@Bench
+fun BenchWindowMaxSimd10k(b: ^testing.Bench) {
+	let n: I64 = 10000
+	let vals = MakeBenchValues(n)
+	let s = vals.AsSlice()
+	b.SetBytes(n * 8)
+	b.Iter(() => { b.Keep(WindowMax(s) ?? 0.0) })
+}
+
+@Bench
+fun BenchWindowAggScalar10k(b: ^testing.Bench) {
+	let n: I64 = 10000
+	let vals = MakeBenchValues(n)
+	let s = vals.AsSlice()
+	b.SetBytes(n * 8)
+	b.Iter(() => {
+		let a = BenchScalarAgg(s)
+		b.Keep(a.sum)
+		b.Keep(a.min)
+		b.Keep(a.max)
+	})
+}
+
+@Bench
+fun BenchWindowAggSimd10k(b: ^testing.Bench) {
+	let n: I64 = 10000
+	let vals = MakeBenchValues(n)
+	let s = vals.AsSlice()
+	b.SetBytes(n * 8)
+	b.Iter(() => {
+		match WindowAggregate(s) {
+			.Some(a) => {
+				b.Keep(a.sum)
+				b.Keep(a.min)
+				b.Keep(a.max)
+			}
+			.None => {}
+		}
 	})
 }

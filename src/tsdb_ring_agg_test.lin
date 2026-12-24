@@ -1,0 +1,236 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+
+fun AggRef(values: Slice[F64]) -> ?WindowAgg {
+	let n = values.Len()
+	if n == 0 { return .None }
+	var sum = values[0]
+	var minV = values[0]
+	var maxV = values[0]
+	var i: I64 = 1
+	for i < n {
+		let v = values[i]
+		sum = sum + v
+		minV = math.Min(minV, v)
+		maxV = math.Max(maxV, v)
+		i += 1
+	}
+	.Some(WindowAgg{
+		count: n
+		sum: sum
+		min: minV
+		max: maxV
+		avg: sum / n as F64
+	})
+}
+
+fun AssertOptF64Exact(t: ^testing.Test, got: ?F64, want: ?F64, label: String) {
+	match got {
+		.None => {
+			match want {
+				.None => {}
+				.Some(_) => t.Fail(label + ": expected Some, got None")
+			}
+		}
+		.Some(g) => {
+			match want {
+				.None => t.Fail(label + ": expected None, got Some")
+				.Some(w) => {
+					if math.IsNaN(w) {
+						t.Assert(math.IsNaN(g), label + ": expected NaN")
+					} else {
+						t.Equal(F64ToBits(g), F64ToBits(w), label + ": bit-exact mismatch")
+					}
+				}
+			}
+		}
+	}
+}
+
+fun AssertAggExact(t: ^testing.Test, gotOpt: ?WindowAgg, wantOpt: ?WindowAgg, label: String) {
+	match gotOpt {
+		.None => {
+			match wantOpt {
+				.None => {}
+				.Some(_) => t.Fail(label + ": expected Some agg, got None")
+			}
+		}
+		.Some(g) => {
+			match wantOpt {
+				.None => t.Fail(label + ": expected None agg, got Some")
+				.Some(w) => {
+					t.Equal(g.count, w.count, label + ": count")
+					if math.IsNaN(w.sum) {
+						t.Assert(math.IsNaN(g.sum), label + ": sum NaN")
+					} else {
+						t.Equal(g.sum, w.sum, label + ": sum")
+					}
+					if math.IsNaN(w.min) {
+						t.Assert(math.IsNaN(g.min), label + ": min NaN")
+					} else {
+						t.Equal(g.min, w.min, label + ": min")
+					}
+					if math.IsNaN(w.max) {
+						t.Assert(math.IsNaN(g.max), label + ": max NaN")
+					} else {
+						t.Equal(g.max, w.max, label + ": max")
+					}
+					if math.IsNaN(w.avg) {
+						t.Assert(math.IsNaN(g.avg), label + ": avg NaN")
+					} else {
+						t.Equal(g.avg, w.avg, label + ": avg")
+					}
+				}
+			}
+		}
+	}
+}
+
+@Test
+fun TestWindowAggSizesAndTailLoops(t: ^testing.Test) {
+	// Empty slice.
+	var empty = List[F64].New()
+	t.Equal(WindowSum(empty.AsSlice()), 0.0)
+	AssertOptF64Exact(t, WindowMin(empty.AsSlice()), .None, "empty min")
+	AssertOptF64Exact(t, WindowMax(empty.AsSlice()), .None, "empty max")
+	AssertOptF64Exact(t, WindowAvg(empty.AsSlice()), .None, "empty avg")
+	AssertAggExact(t, WindowAggregate(empty.AsSlice()), .None, "empty agg")
+
+	// Exercise every length 1..33 (covers n==1, 2-lane, 4-lane, and scalar tails of 0, 1, 2, 3).
+	var n: I64 = 1
+	for n <= 33 {
+		var vals = List[F64].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			let v = ((i * 7 + 3) % 19 - 9) as F64 * 0.5
+			vals.Push(v)
+			i += 1
+		}
+		let s = vals.AsSlice()
+		let wantOpt = AggRef(s)
+		match wantOpt {
+			.Some(w) => {
+				t.Equal(WindowSum(s), w.sum, "sum n=" + n.ToString())
+				AssertOptF64Exact(t, WindowMin(s), .Some(w.min), "min n=" + n.ToString())
+				AssertOptF64Exact(t, WindowMax(s), .Some(w.max), "max n=" + n.ToString())
+				AssertOptF64Exact(t, WindowAvg(s), .Some(w.avg), "avg n=" + n.ToString())
+				AssertAggExact(t, WindowAggregate(s), wantOpt, "agg n=" + n.ToString())
+			}
+			.None => t.Fail("unexpected None")
+		}
+		n += 1
+	}
+}
+
+@Test
+fun TestWindowAggNaNAndInfSemantics(t: ^testing.Test) {
+	let nan = BitsToF64(0x7FF8000000000001u64)
+	let posInf = BitsToF64(0x7FF0000000000000u64)
+	let negInf = BitsToF64(0xFFF0000000000000u64)
+
+	// Test NaN at every position in a length-9 slice (vec4 lane 0..3, vec2 lane, scalar tail).
+	var pos: I64 = 0
+	for pos < 9 {
+		var vals = List[F64].WithCapacity(9)
+		var i: I64 = 0
+		for i < 9 {
+			if i == pos {
+				vals.Push(nan)
+			} else {
+				vals.Push((i + 1) as F64)
+			}
+			i += 1
+		}
+		let s = vals.AsSlice()
+		t.Assert(math.IsNaN(WindowSum(s)), "sum NaN at pos=" + pos.ToString())
+		AssertOptF64Exact(t, WindowMin(s), .Some(nan), "min NaN at pos=" + pos.ToString())
+		AssertOptF64Exact(t, WindowMax(s), .Some(nan), "max NaN at pos=" + pos.ToString())
+		AssertOptF64Exact(t, WindowAvg(s), .Some(nan), "avg NaN at pos=" + pos.ToString())
+		AssertAggExact(t, WindowAggregate(s), AggRef(s), "agg NaN at pos=" + pos.ToString())
+		pos += 1
+	}
+
+	// Single NaN.
+	let singleNan: Slice[F64] = [nan]
+	t.Assert(math.IsNaN(WindowSum(singleNan)), "single NaN sum")
+	AssertOptF64Exact(t, WindowMin(singleNan), .Some(nan), "single NaN min")
+	AssertOptF64Exact(t, WindowMax(singleNan), .Some(nan), "single NaN max")
+	AssertOptF64Exact(t, WindowAvg(singleNan), .Some(nan), "single NaN avg")
+	AssertAggExact(t, WindowAggregate(singleNan), AggRef(singleNan), "single NaN agg")
+
+	// +Inf only.
+	let withPosInf: Slice[F64] = [1.0, -5.0, posInf, 2.0, 9.0, 3.0, 4.0]
+	AssertOptF64Exact(t, .Some(WindowSum(withPosInf)), .Some(posInf), "+Inf sum")
+	AssertOptF64Exact(t, WindowMin(withPosInf), .Some(-5.0), "+Inf min")
+	AssertOptF64Exact(t, WindowMax(withPosInf), .Some(posInf), "+Inf max")
+	AssertOptF64Exact(t, WindowAvg(withPosInf), .Some(posInf), "+Inf avg")
+	AssertAggExact(t, WindowAggregate(withPosInf), AggRef(withPosInf), "+Inf agg")
+
+	// -Inf only.
+	let withNegInf: Slice[F64] = [1.0, 7.0, negInf, 2.0, -3.0, 4.0, 5.0]
+	AssertOptF64Exact(t, .Some(WindowSum(withNegInf)), .Some(negInf), "-Inf sum")
+	AssertOptF64Exact(t, WindowMin(withNegInf), .Some(negInf), "-Inf min")
+	AssertOptF64Exact(t, WindowMax(withNegInf), .Some(7.0), "-Inf max")
+	AssertOptF64Exact(t, WindowAvg(withNegInf), .Some(negInf), "-Inf avg")
+	AssertAggExact(t, WindowAggregate(withNegInf), AggRef(withNegInf), "-Inf agg")
+
+	// Both +Inf and -Inf (no NaN): sum/avg are NaN, min is -Inf, max is +Inf.
+	let bothInf: Slice[F64] = [1.0, posInf, 2.0, negInf, 3.0, 4.0, 5.0]
+	t.Assert(math.IsNaN(WindowSum(bothInf)), "both Inf sum NaN")
+	AssertOptF64Exact(t, WindowMin(bothInf), .Some(negInf), "both Inf min")
+	AssertOptF64Exact(t, WindowMax(bothInf), .Some(posInf), "both Inf max")
+	AssertOptF64Exact(t, WindowAvg(bothInf), .Some(nan), "both Inf avg NaN")
+	AssertAggExact(t, WindowAggregate(bothInf), AggRef(bothInf), "both Inf agg")
+
+	// Both +Inf, -Inf, and NaN: everything is NaN.
+	let allSpecial: Slice[F64] = [posInf, negInf, 1.0, 2.0, nan, 3.0, 4.0]
+	t.Assert(math.IsNaN(WindowSum(allSpecial)), "allSpecial sum NaN")
+	AssertOptF64Exact(t, WindowMin(allSpecial), .Some(nan), "allSpecial min NaN")
+	AssertOptF64Exact(t, WindowMax(allSpecial), .Some(nan), "allSpecial max NaN")
+	AssertOptF64Exact(t, WindowAvg(allSpecial), .Some(nan), "allSpecial avg NaN")
+	AssertAggExact(t, WindowAggregate(allSpecial), AggRef(allSpecial), "allSpecial agg")
+
+	// Negative zero preserved in scalar min/max exact checks.
+	let negZero = BitsToF64(0x8000000000000000u64)
+	let zeros: Slice[F64] = [0.0, negZero, 0.0, 0.0, 0.0]
+	t.Equal(WindowSum(zeros), 0.0)
+	t.Equal(WindowAvg(zeros) ?? 1.0, 0.0)
+	t.Equal(WindowMin(zeros) ?? 1.0, 0.0)
+	t.Equal(WindowMax(zeros) ?? 1.0, 0.0)
+}
+
+@Test
+fun TestWindowAggLargeAndRingIntegration(t: ^testing.Test) {
+	// Differential check on 10,003 smooth telemetry points (odd tail length = 3).
+	let n: I64 = 10003
+	var ring = MustNew(t, 16, 16384)
+	var expected = List[F64].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		let v = SmoothVal(i)
+		expected.Push(v)
+		MustPush(t, var ring, SmoothTs(i), v)
+		i += 1
+	}
+	var scratchTs = List[I64].WithCapacity(n)
+	var scratchVals = List[F64].WithCapacity(n)
+	let gotFull = ring.AggregateRange(SmoothTs(0), SmoothTs(n - 1), var scratchTs, var scratchVals)
+	let wantFull = AggRef(expected.AsSlice())
+	AssertAggExact(t, gotFull, wantFull, "ring full aggregate")
+
+	// Out-of-bounds range returns None even when scratch lists were previously populated.
+	let gotEmpty = ring.AggregateRange(0, 100, var scratchTs, var scratchVals)
+	AssertAggExact(t, gotEmpty, .None, "ring empty aggregate clears scratch")
+
+	// Sub-window aggregation with exact range [1000, 1236] (237 points, tail length 1).
+	let gotSub = ring.AggregateRange(SmoothTs(1000), SmoothTs(1236), var scratchTs, var scratchVals)
+	var subVals = List[F64].WithCapacity(237)
+	var j: I64 = 1000
+	for j <= 1236 {
+		subVals.Push(SmoothVal(j))
+		j += 1
+	}
+	AssertAggExact(t, gotSub, AggRef(subVals.AsSlice()), "ring sub-window aggregate")
+}
