@@ -13,14 +13,16 @@ pub const MAX_POINT_BITS: I64 = 145
 /// Losslessly reinterprets an IEEE-754 `F64` as its raw 64-bit representation.
 @Inline
 pub fun F64ToBits(v: F64) -> U64 {
-	// Lin 0.20.2 has no safe F64.ToBits(); mem.BitCast is the canonical pure-value conversion
-	// used by core.math, protobuf, and dataframe to preserve -0.0, subnormals, and NaN payloads.
+	// SAFETY: F64 and U64 are both 8-byte plain value types; every bit pattern is a valid U64.
+	// mem.BitCast performs a pure value reinterpretation preserving -0.0, subnormals, and NaN payloads.
 	unsafe mem.BitCast[U64, F64](v)
 }
 
 /// Losslessly reinterprets a raw 64-bit pattern as an IEEE-754 `F64`.
 @Inline
 pub fun BitsToF64(b: U64) -> F64 {
+	// SAFETY: U64 and F64 are both 8-byte plain value types; every bit pattern is a valid IEEE-754 F64.
+	// mem.BitCast performs a pure value reinterpretation preserving -0.0, subnormals, and NaN payloads.
 	unsafe mem.BitCast[F64, U64](b)
 }
 
